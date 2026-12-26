@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hey Aditya wake word demo</title>
+<style>
+  :root{color-scheme:light dark;--bg:#eef3f8;--ink:#14213d;--line:#b8c6d8;--hit:#ffb703}
+  @media (prefers-color-scheme:dark){:root{--bg:#14213d;--ink:#eef3f8;--line:#3a4a6b}}
+  body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font:18px/1.5 system-ui,sans-serif;transition:background .2s}
+  body.hit{background:var(--hit);color:#14213d}
+  main{max-width:28rem;margin:auto;padding:2rem 1.25rem}
+  h1{font-size:2.5rem;line-height:1.1;margin:0 0 1rem}
+  button{font:inherit;font-weight:700;padding:.8rem 1.6rem;border:2px solid currentColor;background:transparent;color:inherit;border-radius:2rem;cursor:pointer}
+  .bar{height:14px;border:1px solid var(--line);margin:.25rem 0 1rem}
+  .bar div{height:100%;width:0;background:currentColor}
+</style>
+</head>
+<body>
+<main>
+  <h1>Say “Hey Aditya”</h1>
+  <p id="status" role="status">Loading the model…</p>
+  <button id="toggle" disabled>Start listening</button>
+  <p>Match: <span id="score">0%</span></p>
+  <div class="bar"><div id="scoreBar"></div></div>
+  <p>Microphone level</p>
+  <div class="bar"><div id="levelBar"></div></div>
+  <p>Detections: <strong id="count">0</strong></p>
+  <p>Audio is processed on your device and is not uploaded.</p>
+</main>
+ 
+<script src="edge-impulse-standalone.js"></script>
+<script src="run-impulse.js"></script>
+<script>
+const RATE = 16000, THRESHOLD = 0.85, NEEDED = 2, STEP = 4000;
+const $ = id => document.getElementById(id);
+const classifier = new EdgeImpulseClassifier();
+let ctx, stream, samples, fresh, pos, count = 0, lastHit = 0, streak = 0;
+ 
+classifier.init().then(() => {
+  $('status').textContent = 'Ready';
+  $('toggle').disabled = false;
+}).catch(e => $('status').textContent = 'Model did not load: ' + e);
+ 
+// Convert the device's sample rate to 16 kHz by averaging neighbouring samples
+function resample(input, from) {
+  const ratio = from / RATE;
+  const out = [];
+  for (; pos < input.length; pos += ratio) {
+    const a = Math.floor(pos);
+    const b = Math.min(input.length, Math.max(a + 1, Math.floor(pos + ratio)));
+    let sum = 0;
+    for (let i = a; i < b; i++) sum += input[i];
+    out.push(Math.round(Math.max(-1, Math.min(1, sum / (b - a))) * 32767));
+  }
+  pos -= input.length;
+  return out;
+}
+ 
+function onAudio(chunk) {
+  for (const s of resample(chunk, ctx.sampleRate)) {
+    samples.push(s);
+    fresh++;
+  }
+  if (samples.length > RATE) samples.splice(0, samples.length - RATE);
+  if (samples.length < RATE || fresh < STEP) return;
+  fresh = 0;
+ 
+  const peak = samples.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  $('levelBar').style.width = Math.min(100, peak / 100) + '%';
+ 
+  // Skip near-silent audio, which this model can mistake for the wake word
+  const score = peak < 50 ? 0 :
+    classifier.classify(samples).results.find(r => r.label === 'hey_aditya').value;
+ 
+  $('score').textContent = Math.round(score * 100) + '%';
+  $('scoreBar').style.width = score * 100 + '%';
+ 
+  // Require consecutive high scores so one-off spikes are ignored
+  streak = score >= THRESHOLD ? streak + 1 : 0;
+ 
+  if (streak >= NEEDED && Date.now() - lastHit > 1500) {
+    lastHit = Date.now();
+    $('count').textContent = ++count;
+    document.body.classList.add('hit');
+    setTimeout(() => document.body.classList.remove('hit'), 800);
+  }
+}
+ 
+async function start() {
+  stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  ctx = new AudioContext();
+  const code = `registerProcessor('tap', class extends AudioWorkletProcessor {
+    process(inputs) {
+      if (inputs[0][0]) this.port.postMessage(inputs[0][0].slice());
+      return true;
+    }
+  });`;
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+  samples = []; fresh = 0; pos = 0; streak = 0;
+  const node = new AudioWorkletNode(ctx, 'tap');
+  node.port.onmessage = e => onAudio(e.data);
+  ctx.createMediaStreamSource(stream).connect(node);
+  node.connect(ctx.destination);
+  await ctx.resume();
+}
+ 
+function stop() {
+  stream?.getTracks().forEach(t => t.stop());
+  ctx?.close();
+  stream = ctx = null;
+}
+ 
+$('toggle').onclick = async () => {
+  if (stream) {
+    stop();
+    $('toggle').textContent = 'Start listening';
+    $('status').textContent = 'Stopped';
+    return;
+  }
+  try {
+    await start();
+    $('toggle').textContent = 'Stop listening';
+    $('status').textContent = 'Listening';
+  } catch (e) {
+    stop();
+    $('status').textContent = 'Could not use the microphone. Allow access and open this page over https or localhost.';
+  }
+};
+</script>
+</body>
+</html>
+ 
